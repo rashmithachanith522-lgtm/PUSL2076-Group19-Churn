@@ -75,3 +75,108 @@ varImpPlot(rf_model, main = "Variable Importance - Random Forest")
 png("report/figures/10_rf_importance.png", width = 900, height = 600)
 varImpPlot(rf_model, main = "Variable Importance - Random Forest")
 dev.off()
+
+#Step 6: ROC curves and AUC
+
+#Get the predicted probability of "Yes" for each model
+tree_prob <- predict(tree_model, newdata = test_data, type = "prob")[, "Yes"]
+rf_prob   <- predict(rf_model,   newdata = test_data, type = "prob")[, "Yes"]
+
+# Build ROC curves
+log_roc  <- roc(test_data$Exited, log_prob,  levels = c("No", "Yes"), direction = "<")
+tree_roc <- roc(test_data$Exited, tree_prob, levels = c("No", "Yes"), direction = "<")
+rf_roc   <- roc(test_data$Exited, rf_prob,   levels = c("No", "Yes"), direction = "<")
+
+#AUC values (closer to 1 is better, 0.5 = random guessing)
+auc(log_roc)
+auc(tree_roc)
+auc(rf_roc)
+
+#Plot all ROC curves together and save
+p_roc <- ggroc(list(Logistic = log_roc, `Decision Tree` = tree_roc,
+                    `Random Forest` = rf_roc)) +
+  geom_abline(slope = 1, intercept = 1, linetype = "dashed", colour = "grey") +
+  labs(title = "ROC Curves of Classification Models", colour = "Model") +
+  theme_minimal()
+p_roc
+ggsave("report/figures/15_roc_curves.png", p_roc, width = 7, height = 5)
+
+#Tune Random Forest with cross-validation and down-sampling
+
+ctrl <- trainControl(
+  method          = "cv",
+  number          = 5,
+  classProbs      = TRUE,
+  summaryFunction = twoClassSummary,
+  sampling        = "down"
+)
+
+set.seed(2076)
+rf_tuned <- train(
+  Exited ~ ., data = train_data,
+  method    = "rf",
+  metric    = "ROC",
+  trControl = ctrl,
+  tuneGrid  = expand.grid(mtry = c(2, 4, 6, 8)),
+  ntree     = 300
+)
+
+rf_tuned               
+plot(rf_tuned)         
+
+png("report/figures/16_rf_tuning.png", width = 700, height = 500)
+plot(rf_tuned, main = "Random Forest Tuning (mtry vs ROC)")
+dev.off()
+
+#Evaluate the tuned model on the test set
+rf_tuned_pred <- predict(rf_tuned, newdata = test_data)
+rf_tuned_prob <- predict(rf_tuned, newdata = test_data, type = "prob")[, "Yes"]
+rf_tuned_roc  <- roc(test_data$Exited, rf_tuned_prob, levels = c("No", "Yes"), direction = "<")
+
+confusionMatrix(rf_tuned_pred, test_data$Exited, positive = "Yes", mode = "everything")
+auc(rf_tuned_roc)
+
+#Find a better probability threshold for logistic regression
+
+best_threshold <- coords(log_roc, "best", ret = "threshold",
+                         best.method = "youden")
+best_threshold
+
+log_pred_tuned <- factor(if_else(log_prob > best_threshold$threshold, "Yes", "No"),
+                         levels = c("No", "Yes"))
+
+confusionMatrix(log_pred_tuned, test_data$Exited, positive = "Yes", mode = "everything")
+
+#Compare all models in one table
+#Save each confusion matrix
+log_cm       <- confusionMatrix(log_pred,       test_data$Exited, positive = "Yes")
+log_tuned_cm <- confusionMatrix(log_pred_tuned, test_data$Exited, positive = "Yes")
+tree_cm      <- confusionMatrix(tree_pred,      test_data$Exited, positive = "Yes")
+rf_cm        <- confusionMatrix(rf_pred,        test_data$Exited, positive = "Yes")
+rf_tuned_cm  <- confusionMatrix(rf_tuned_pred,  test_data$Exited, positive = "Yes")
+
+#Helper function: take one model's results and return one table row
+get_metrics <- function(model_name, cm, roc_obj) {
+  tibble(
+    Model     = model_name,
+    Accuracy  = cm$overall["Accuracy"],
+    Precision = cm$byClass["Precision"],
+    Recall    = cm$byClass["Recall"],
+    F1        = cm$byClass["F1"],
+    AUC       = as.numeric(auc(roc_obj))
+  )
+}
+
+model_comparison <- bind_rows(
+  get_metrics("Logistic Regression (0.5)",      log_cm,       log_roc),
+  get_metrics("Logistic Regression (tuned)",    log_tuned_cm, log_roc),
+  get_metrics("Decision Tree",                  tree_cm,      tree_roc),
+  get_metrics("Random Forest",                  rf_cm,        rf_roc),
+  get_metrics("Random Forest (tuned + CV)",     rf_tuned_cm,  rf_tuned_roc)
+) %>%
+  mutate(across(where(is.numeric), ~ round(.x, 3)))
+
+model_comparison
+
+#Save the table for the report
+write_csv(model_comparison, "report/model_comparison.csv")
